@@ -1,9 +1,11 @@
+import { campAt, campById, initialRaiders, RAIDER_CAMPS, TRUCE_COST, TRUCE_TURNS, RAID_SIZE, RAID_LOOT, RAID_INTERVAL, RAID_RADIUS, DEFENSE_LIMIT, resolveSkirmish, type CampId, type RaiderState } from './factions';
+
 export type Resource = 'materials' | 'supplies' | 'data';
 export type Stock = Record<Resource, number>;
 export type JobKind = 'factory' | 'research' | 'recruit' | 'generator' | 'outpost' | 'extractor';
 export type Tile = { id: string; q: number; r: number; terrain: 'waste' | 'ridge' | 'ruins' | 'water'; resource?: Resource; name?: string; rival?: boolean };
 export type Job = { id: number; kind: JobKind; tile?: string; remaining: number; total: number; cost: Stock };
-export type State = { version: 1; turn: number; stock: Stock; factory: number; tech: number; generators: number; civilians: number; troops: number; outposts: string[]; extractors: string[]; jobs: Job[]; nextId: number; log: string[] };
+export type State = { version: 2; turn: number; stock: Stock; factory: number; tech: number; generators: number; civilians: number; troops: number; outposts: string[]; extractors: string[]; jobs: Job[]; nextId: number; log: string[]; raiders: RaiderState };
 export const CAPITAL = '2,4';
 export const RIVAL = '9,2';
 export const tiles: Tile[] = Array.from({ length: 80 }, (_, i) => {
@@ -17,16 +19,17 @@ export const tiles: Tile[] = Array.from({ length: 80 }, (_, i) => {
 export const tileById = (id: string) => tiles.find(t => t.id === id)!;
 export const distance = (a: Tile, b: Tile) => Math.max(Math.abs(a.q - b.q), Math.abs(a.r - b.r), Math.abs(a.q + a.r - b.q - b.r));
 export function influence(s: State, t: Tile) { return !t.rival && [CAPITAL, ...s.outposts].some(id => distance(tileById(id), t) <= 1); }
-export function initialState(): State { return { version: 1, turn: 1, stock: { materials: 480, supplies: 520, data: 100 }, factory: 1, tech: 0, generators: 1, civilians: 800, troops: 100, outposts: [], extractors: [], jobs: [], nextId: 1, log: ['Your council awaits orders. Rebuild Ironhaven. Claim the frontier.'] }; }
+export function initialState(): State { return { version: 2, turn: 1, stock: { materials: 480, supplies: 520, data: 100 }, factory: 1, tech: 0, generators: 1, civilians: 800, troops: 100, outposts: [], extractors: [], jobs: [], nextId: 1, log: ['Your council awaits orders. Rebuild Ironhaven. Claim the frontier.'], raiders: initialRaiders() }; }
 export const titles: Record<JobKind, string> = { factory: 'Upgrade foundry', research: 'Research extraction', recruit: 'Train 100 troops', generator: 'Build generator', outpost: 'Establish outpost', extractor: 'Build extractor' };
 export function quote(s: State, kind: JobKind): { cost: Stock; turns: number } {
   const amounts: Record<JobKind, [number, number, number, number]> = { factory: [180 + (s.factory - 1) * 90, 0, 0, 2], research: [60, 0, 80 + s.tech * 40, 3], recruit: [70, 120, 0, 2], generator: [160, 30, 0, 2], outpost: [140, 70, 0, 2], extractor: [90, 0, 0, 1] };
   const [materials, supplies, data, turns] = amounts[kind]; return { cost: { materials, supplies, data }, turns };
 }
 export const power = (s: State) => ({ used: 20 + s.factory * 15 + s.extractors.length * 5, capacity: s.generators * 80 });
+export function extractionAllowed(s: State, id: string) { const camp = campAt(id); return !camp || s.raiders.truces[camp.id] > 0; }
 export function income(s: State): Stock {
   const rate: Stock = { materials: 35 + s.factory * 20, supplies: 65 - Math.ceil(s.troops / 10) - s.outposts.length * 5, data: 12 };
-  for (const id of s.extractors) { const t = tileById(id); if (influence(s, t) && t.resource) rate[t.resource] += 25 + s.tech * 10; }
+  for (const id of s.extractors) { const t = tileById(id); if (influence(s, t) && t.resource && extractionAllowed(s, id)) rate[t.resource] += 25 + s.tech * 10; }
   return rate;
 }
 export function blocked(s: State, kind: JobKind, id?: string): string | null {
@@ -72,6 +75,66 @@ export function cancelJob(s: State, id: number): State {
   if (job.kind === 'recruit') n.civilians += 100;
   n.log = [`${titles[job.kind]} cancelled. Resources refunded.`, ...n.log].slice(0, 30); return n;
 }
+
+export function truceBlocked(s: State, id: CampId): string | null {
+  if (!RAIDER_CAMPS.some(c => c.id === id)) return 'Unknown gang.';
+  if (s.raiders.truces[id] > 0) return 'Protection is already active.';
+  if (s.stock.data < TRUCE_COST) return `Requires ${TRUCE_COST} data.`;
+  return null;
+}
+export function buyTruce(s: State, id: CampId): State {
+  if (truceBlocked(s, id)) return s;
+  const n = structuredClone(s);
+  n.stock.data -= TRUCE_COST;
+  n.raiders.truces[id] = TRUCE_TURNS;
+  const raid = n.raiders.active;
+  if (raid?.camp === id) {
+    n.raiders.lastReport = { id: raid.id, camp: id, target: raid.target, turn: n.turn, outcome: 'truce', stolen: 0, humanLosses: 0, raiderLosses: 0 };
+    n.raiders.active = null;
+    n.raiders.nextRaidTurn = n.turn + RAID_INTERVAL;
+  }
+  n.log = [`${campById(id).name}: ${TRUCE_TURNS} turns of protection and camp extraction access purchased for ${TRUCE_COST} data.${raid?.camp === id ? ' Raid cancelled; defenders returned.' : ''}`, ...n.log].slice(0, 30);
+  return n;
+}
+export function assignDefense(s: State, raidId: number, count: number): State {
+  if (!s.raiders.active || s.raiders.active.id !== raidId || !Number.isSafeInteger(count) || count < 0 || count > Math.min(s.troops, DEFENSE_LIMIT)) return s;
+  const n = structuredClone(s);
+  n.raiders.active!.defenders = count;
+  return n;
+}
+
+/** One regional raid at a time. New announcements never resolve on the same turn. */
+function advanceRaiders(s: State, n: State, messages: string[]) {
+  const raid = s.raiders.active;
+  if (raid) {
+    if (s.raiders.truces[raid.camp] > 0) throw new Error('An active raid cannot target a protected faction.');
+    const defenders = Math.min(raid.defenders, s.troops);
+    const result = resolveSkirmish(defenders, raid.strength);
+    const repelled = result.raiderSurvivors === 0;
+    const stolen = repelled ? 0 : Math.min(RAID_LOOT, n.stock.materials);
+    n.troops -= result.humanLosses;
+    n.stock.materials -= stolen;
+    n.raiders.lastReport = { id: raid.id, camp: raid.camp, target: raid.target, turn: n.turn, outcome: repelled ? 'repelled' : 'looted', stolen, humanLosses: result.humanLosses, raiderLosses: result.raiderLosses };
+    n.raiders.active = null;
+    n.raiders.nextRaidTurn = n.turn + RAID_INTERVAL;
+    messages.push(`${campById(raid.camp).name} raid ${repelled ? 'repelled' : `withdrew with ${stolen} materials from frontier shipments`}. ${result.humanLosses} human troops lost; ${result.raiderLosses} raiders destroyed.`);
+  } else if (n.turn >= s.raiders.nextRaidTurn) {
+    // Existing outposts only: completed construction cannot be attacked without warning.
+    const candidates = RAIDER_CAMPS.filter(c => s.raiders.truces[c.id] === 0).flatMap(camp => s.outposts
+      .filter(id => distance(tileById(id), tileById(camp.tile)) <= RAID_RADIUS)
+      .map(target => ({ camp, target, distance: distance(tileById(target), tileById(camp.tile)) })))
+      .sort((a, b) => a.distance - b.distance || a.camp.id.localeCompare(b.camp.id) || a.target.localeCompare(b.target));
+    const next = candidates[0];
+    if (next) {
+      n.raiders.active = { id: n.raiders.nextId++, camp: next.camp.id, target: next.target, announcedTurn: n.turn, strength: RAID_SIZE, defenders: 0 };
+      messages.push(`${next.camp.name}: ${RAID_SIZE} Rivet Jacks preparing to raid sector ${next.target}. Assign defenders or buy protection before ending this turn. Up to ${RAID_LOOT} materials at risk.`);
+    }
+  }
+  for (const camp of RAIDER_CAMPS) {
+    n.raiders.truces[camp.id] = Math.max(0, s.raiders.truces[camp.id] - 1);
+    if (s.raiders.truces[camp.id] === 1) messages.push(`${camp.name}: protection expired after this turn's collection.`);
+  }
+}
 export function endTurn(s: State): State {
   const n = structuredClone(s), rate = income(s), messages: string[] = [];
   n.turn++;
@@ -89,15 +152,38 @@ export function endTurn(s: State): State {
     messages.push(`${titles[job.kind]} complete.`);
   }
   n.jobs = n.jobs.filter(j => j.remaining > 0);
+  advanceRaiders(s, n, messages);
   n.log = [`Turn ${n.turn}: ${messages.join(' ') || 'Production collected. The frontier holds.'}`, ...n.log].slice(0, 30);
   return n;
 }
 export function serialize(s: State) { return JSON.stringify(s); }
 export function deserialize(raw: string): State {
-  const s = JSON.parse(raw) as State;
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('This save is incompatible or damaged.');
+  const legacy = (parsed as { version?: number }).version === 1;
+  const s = parsed as State;
   const integer = (n: unknown, min = 0) => Number.isSafeInteger(n) && (n as number) >= min;
   const ids = (a: unknown) => Array.isArray(a) && new Set(a).size === a.length && a.every(id => typeof id === 'string' && tiles.some(t => t.id === id && !t.rival && t.terrain !== 'water' && t.terrain !== 'ridge'));
-  if (!s || s.version !== 1 || !integer(s.turn, 1) || !s.stock || !['materials', 'supplies', 'data'].every(k => integer(s.stock[k as Resource])) || !integer(s.factory, 1) || s.factory > 4 || !integer(s.tech) || s.tech > 3 || !integer(s.generators, 1) || !integer(s.civilians) || !integer(s.troops) || !integer(s.nextId, 1) || !ids(s.outposts) || s.outposts.includes(CAPITAL) || !ids(s.extractors) || !s.extractors.every(id => tileById(id).resource && influence(s, tileById(id))) || !Array.isArray(s.jobs) || s.jobs.length > 4 || !Array.isArray(s.log) || !s.log.every(x => typeof x === 'string')) throw new Error('This save is incompatible or damaged.');
+  if ((!legacy && s.version !== 2) || !integer(s.turn, 1) || !s.stock || !['materials', 'supplies', 'data'].every(k => integer(s.stock[k as Resource])) || !integer(s.factory, 1) || s.factory > 4 || !integer(s.tech) || s.tech > 3 || !integer(s.generators, 1) || !integer(s.civilians) || !integer(s.troops) || !integer(s.nextId, 1) || !ids(s.outposts) || s.outposts.includes(CAPITAL) || !ids(s.extractors) || !s.extractors.every(id => tileById(id).resource && influence(s, tileById(id))) || !Array.isArray(s.jobs) || s.jobs.length > 4 || !Array.isArray(s.log) || !s.log.every(x => typeof x === 'string')) throw new Error('This save is incompatible or damaged.');
   if (!s.jobs.every(j => j && Object.hasOwn(titles, j.kind) && integer(j.id, 1) && j.id < s.nextId && integer(j.total, 1) && integer(j.remaining, 1) && j.remaining <= j.total && j.cost && ['materials', 'supplies', 'data'].every(k => integer(j.cost[k as Resource])) && (!['outpost', 'extractor'].includes(j.kind) || typeof j.tile === 'string' && tiles.some(t => t.id === j.tile && !t.rival && t.terrain !== 'water' && t.terrain !== 'ridge')))) throw new Error('This save contains invalid projects.');
+  if (legacy) {
+    s.version = 2;
+    s.raiders = initialRaiders(s.turn);
+    for (const camp of RAIDER_CAMPS) {
+      if (s.extractors.includes(camp.tile) || s.jobs.some(j => j.kind === 'extractor' && j.tile === camp.tile)) s.raiders.truces[camp.id] = TRUCE_TURNS;
+    }
+    s.log = ['The Unfinished have appeared. Existing camp extractors receive 3 turns of free access; future access costs 30 data. Raids cannot begin for at least 3 turns.', ...s.log].slice(0, 30);
+  }
+  const r = s.raiders;
+  const validCamp = (id: unknown): id is CampId => RAIDER_CAMPS.some(c => c.id === id);
+  if (!r || !r.truces || !RAIDER_CAMPS.every(c => integer(r.truces[c.id]) && r.truces[c.id] <= TRUCE_TURNS) || Object.keys(r.truces).length !== RAIDER_CAMPS.length || !integer(r.nextRaidTurn, 1) || !integer(r.nextId, 1)) throw new Error('This save contains invalid raider state.');
+  if (r.active !== null) {
+    const a = r.active;
+    if (!a || !integer(a.id, 1) || a.id >= r.nextId || !validCamp(a.camp) || r.truces[a.camp] !== 0 || !s.outposts.includes(a.target) || distance(tileById(a.target), tileById(campById(a.camp).tile)) > RAID_RADIUS || a.announcedTurn !== s.turn || a.strength !== RAID_SIZE || !integer(a.defenders) || a.defenders > Math.min(s.troops, DEFENSE_LIMIT)) throw new Error('This save contains an invalid raid.');
+  }
+  if (r.lastReport !== null) {
+    const p = r.lastReport;
+    if (!p || !integer(p.id, 1) || p.id >= r.nextId || (r.active && p.id >= r.active.id) || !validCamp(p.camp) || !s.outposts.includes(p.target) || !integer(p.turn, 1) || p.turn > s.turn || !['repelled', 'looted', 'truce'].includes(p.outcome) || !integer(p.stolen) || p.stolen > RAID_LOOT || (p.outcome !== 'looted' && p.stolen !== 0) || !integer(p.humanLosses) || p.humanLosses > DEFENSE_LIMIT || !integer(p.raiderLosses) || p.raiderLosses > RAID_SIZE || (p.outcome === 'truce' && (p.humanLosses !== 0 || p.raiderLosses !== 0))) throw new Error('This save contains an invalid raid report.');
+  }
   return s;
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import Phaser from 'phaser';
 import { CAPITAL, RIVAL, tiles, influence, type State, type Tile } from './game';
+import { campAt, campById } from './factions';
 const W = 1120, H = 740, SIZE = 45;
 const point = (t: Tile) => ({ x: 70 + t.q * 78 + t.r * 39, y: 110 + t.r * 67.5 });
 const corners = (x: number, y: number, s = SIZE) => Array.from({ length: 6 }, (_, i) => new Phaser.Math.Vector2(x + Math.cos((60 * i - 30) * Math.PI / 180) * s, y + Math.sin((60 * i - 30) * Math.PI / 180) * s));
@@ -42,6 +43,16 @@ export function WorldMap({ state, selected, onSelect }: { state: State; selected
         for (const id of s.outposts) { const dest = point(tiles.find(t => t.id === id)!); g.lineStyle(5, 0x171e1b, .8); g.lineBetween(cap.x, cap.y, dest.x, dest.y); g.lineStyle(1.5, 0xb39c6a, .65); g.lineBetween(cap.x, cap.y, dest.x, dest.y); }
         for (const t of tiles) {
           const { x, y } = point(t);
+          const camp = campAt(t.id);
+          if (camp) {
+            const protectedSite = s.raiders.truces[camp.id] > 0;
+            g.lineStyle(2, 0x6fb6ad, .85); g.strokePoints(corners(x, y, SIZE - 6), true);
+            // A cog/diamond marker remains distinct from the resource at the hex center.
+            g.fillStyle(0x142f30); g.fillCircle(x - 24, y - 22, 12);
+            g.lineStyle(2, 0x91d0c3); g.strokePoints([{ x: x - 24, y: y - 32 }, { x: x - 14, y: y - 22 }, { x: x - 24, y: y - 12 }, { x: x - 34, y: y - 22 }], true);
+            label(x - 24, y - 22, protectedSite ? '+' : '!', 13, '#c4ede1');
+            if (!s.outposts.includes(t.id)) label(x, y + 34, protectedSite ? 'TRUCE' : 'RAIDER CAMP', 9, '#9ed0c6');
+          }
           if (t.resource && t.id !== CAPITAL) {
             const col = t.resource === 'materials' ? 0xcba877 : t.resource === 'supplies' ? 0x91b9b0 : 0x9da6ca;
             g.fillStyle(0x17201d, .9); g.fillCircle(x, y, 14); g.lineStyle(1, col, .7); g.strokeCircle(x, y, 14);
@@ -63,6 +74,15 @@ export function WorldMap({ state, selected, onSelect }: { state: State; selected
           const hit = this.add.zone(x, y, 70, 68).setInteractive({ useHandCursor: true });
           hit.on('pointerdown', () => current.current.onSelect(t.id));
           hit.on('pointerover', () => { this.game.canvas.title = `${t.name || `Sector ${t.id}`} · ${t.resource || t.terrain}`; });
+        }
+        const raid = s.raiders.active;
+        if (raid) {
+          const from = point(tiles.find(t => t.id === campById(raid.camp).tile)!);
+          const target = point(tiles.find(t => t.id === raid.target)!);
+          g.lineStyle(2, 0xeea175, .9); g.lineBetween(from.x, from.y, target.x, target.y);
+          g.lineStyle(3, 0xeea175); g.strokePoints(corners(target.x, target.y, SIZE - 1), true);
+          this.add.rectangle(target.x, target.y - 45, 122, 20, 0x3c211a, .95);
+          label(target.x, target.y - 45, 'INCOMING RAID', 10, '#ffd3ab');
         }
         // Cartographer's compass.
         g.lineStyle(1, 0xc5b481, .6); g.strokeCircle(73, 650, 25); g.lineBetween(73, 620, 73, 680); g.lineBetween(43, 650, 103, 650); g.fillStyle(0xc5b481); g.fillTriangle(73, 625, 68, 652, 78, 652); label(73, 606, 'N', 13, '#c5b481');
